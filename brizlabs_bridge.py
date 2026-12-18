@@ -511,6 +511,16 @@ class BrizLabsLocalServer:
                     if connect_flags & 0x80:  # Username flag
                         username, idx = decode_mqtt_str(body, idx)
 
+                    # The official BrizLabs phone app also resolves mqtt.brizlabs.com and connects with
+                    # client_id "app_<account>|<ts>". It is not a light, so refuse it instead of
+                    # registering a phantom device in Home Assistant.
+                    if client_id.startswith("app_"):
+                        log.info("Refusing BrizLabs phone app connection from %s (client_id=%s)", peer_ip, client_id)
+                        self.record_log(f"REFUSED app client ({peer_ip})")
+                        writer.write(b"\x20\x02\x00\x05")  # CONNACK: not authorized
+                        await writer.drain()
+                        return
+
                     # Extract BrizLabs device ID from client_id ("rlink_<id>|<ts>") or username ("<id>|signMethod=...")
                     raw_id = client_id.split("|", 1)[0]
                     if raw_id.startswith("rlink_"):
