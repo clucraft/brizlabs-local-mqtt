@@ -1,0 +1,45 @@
+services:
+  brizlabs-local-bridge:
+    build: .
+    container_name: brizlabs-local-bridge
+    restart: unless-stopped
+    environment:
+      # Local listener for the BrizLabs lights (mqtt.brizlabs.com -> this container's IP)
+      MQTT_BIND: "0.0.0.0"
+      MQTT_PORT: "1883"
+      WEB_BIND: "0.0.0.0"
+      WEB_PORT: "8088"
+      # Your existing Home Assistant Mosquitto broker (override via .env)
+      HA_MQTT_HOST: "${HA_MQTT_HOST:-192.168.1.100}"
+      HA_MQTT_PORT: "${HA_MQTT_PORT:-1883}"
+      HA_MQTT_USER: "${HA_MQTT_USER:-}"
+      HA_MQTT_PASS: "${HA_MQTT_PASS:-}"
+      HA_DISCOVERY_PREFIX: "${HA_DISCOVERY_PREFIX:-homeassistant}"
+      BRIDGE_BASE_TOPIC: "${BRIDGE_BASE_TOPIC:-brizlabs}"
+      LOG_LEVEL: "${LOG_LEVEL:-INFO}"
+    ports:
+      # NOTE: If your Docker host already runs Mosquitto on host port 1883, either:
+      #   1) Give this container its own LAN IP using the macvlan network example below (recommended), OR
+      #   2) Map a different host port (e.g. "1884:1883") and add a router DNAT rule for
+      #      your lights -> TCP 1883 -> <docker-host>:1884, OR
+      #   3) Run this stack on a LAN host whose port 1883 is free.
+      - "1883:1883"
+      - "8088:8088"
+
+# --- Optional: Dedicated LAN IP via Docker macvlan ---
+# Uncomment if running alongside an existing Mosquitto broker on port 1883
+# (replace eth0 with your host NIC name and pick a free static IP outside DHCP):
+#
+#    networks:
+#      lan_macvlan:
+#        ipv4_address: 192.168.1.56
+#
+# networks:
+#   lan_macvlan:
+#     driver: macvlan
+#     driver_opts:
+#       parent: eth0
+#     ipam:
+#       config:
+#         - subnet: 192.168.1.0/24
+#           gateway: 192.168.1.1
