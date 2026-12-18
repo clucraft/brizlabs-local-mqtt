@@ -75,6 +75,18 @@ SCENE_EFFECTS: dict[str, str] = {
     "Effect 28": "2803e800000000000",
 }
 
+# Work modes. The lights accept Tuya-style command names but report their own names back
+# (observed on pid MV2vjpcpei24Dj): sending "white" reports "white", "colour" reports
+# "dynamic", "scene" reports "custom", and "music" reports an entry with no value. Any other
+# string is rejected and the light falls back to "white". Keys are the names the light
+# reports (and Home Assistant shows); values are the commands that select them.
+WORK_MODE_COMMANDS: dict[str, str] = {
+    "white": "white",
+    "dynamic": "colour",
+    "custom": "scene",
+    "music": "music",
+}
+
 
 # ---------------------------------------------------------------------------
 # Minimal MQTT 3.1.1 Wire Encoding / Decoding
@@ -357,7 +369,7 @@ class HomeAssistantBridge:
                     "command_topic": f"{prefix}/set/work_mode",
                     "availability": availability,
                     "availability_mode": "all",
-                    "options": ["white", "scene", "music", "schedule"],
+                    "options": list(WORK_MODE_COMMANDS),
                     "icon": "mdi:lightbulb-auto",
                     "device": device_info,
                 },
@@ -475,11 +487,17 @@ class BrizLabsLocalServer:
             data["switch_led"] = payload.lower() in ("1", "true", "on")
         elif prop in ("bright_value", "color_mixture", "scene_factory", "countdown", "sensitivity", "device_music"):
             data[prop] = int(float(payload))
+        elif prop == "work_mode":
+            # Translate the reported name Home Assistant shows into the command the light accepts
+            data["work_mode"] = WORK_MODE_COMMANDS.get(payload, payload)
         else:
             data[prop] = payload
 
         if data:
             await dev.send_property_set(data)
+            if prop == "work_mode" and payload in WORK_MODE_COMMANDS:
+                # Cache the reported name, not the command, so HA shows a valid option until the light confirms
+                dev.state["work_mode"] = payload
             self.record_log(f"HA -> {device_id}: {json.dumps(data)}")
             if self.ha:
                 self.ha.publish_state(dev)
@@ -638,8 +656,10 @@ class BrizLabsLocalServer:
 
             data = msg.get("data") or {}
             for key, entry in data.items():
-                if isinstance(entry, dict) and "value" in entry:
-                    dev.state[key] = entry["value"]
+                if isinstance(entry, dict):
+                    # Entries without a value (the light reports work_mode "music" this way) keep the cached state
+                    if "value" in entry:
+                        dev.state[key] = entry["value"]
                 else:
                     dev.state[key] = entry
 
