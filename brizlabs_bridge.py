@@ -221,6 +221,7 @@ class HomeAssistantBridge:
         base_topic: str,
         loop: asyncio.AbstractEventLoop,
         command_cb: Callable[[str, str, str], Any],
+        devices_cb: Callable[[], list[DeviceSession]] | None = None,
     ) -> None:
         self.host = host
         self.port = port
@@ -230,6 +231,10 @@ class HomeAssistantBridge:
         self.base_topic = base_topic.rstrip("/")
         self.loop = loop
         self.command_cb = command_cb
+        # Returns every light the bridge knows about, so discovery and state can be
+        # re-sent after the broker or Home Assistant restarts.
+        self.devices_cb = devices_cb
+        self.ha_status_topic = f"{self.discovery_prefix}/status"
         self.client: Any = None
         self.connected = False
         self.discovered_devices: set[str] = set()
@@ -279,8 +284,11 @@ class HomeAssistantBridge:
             client.publish(f"{self.base_topic}/bridge/status", "online", retain=True)
             client.subscribe(f"{self.base_topic}/+/set/+")
             client.subscribe(f"{self.base_topic}/+/set")
-            # Re-publish discovery for already-known devices
-            self.discovered_devices.clear()
+            # Home Assistant's birth message ("online" when it starts up)
+            client.subscribe(self.ha_status_topic)
+            # A broker without persistence forgets every retained discovery/state
+            # message when it restarts, so send them all again for known lights.
+            self.schedule_resync("connected to broker")
         else:
             log.error("Failed to connect to Home Assistant MQTT broker: rc=%s", rc)
 
@@ -288,10 +296,38 @@ class HomeAssistantBridge:
         self.connected = False
         log.warning("Disconnected from Home Assistant MQTT broker")
 
+    def schedule_resync(self, reason: str) -> None:
+        """Re-send discovery, availability and state for every known light.
+
+        Called from paho's network thread; the work runs on the asyncio loop,
+        which owns the device sessions.
+        """
+        self.discovered_devices.clear()
+        if self.devices_cb is None:
+            return
+        try:
+            self.loop.call_soon_threadsafe(self.resync_all, reason)
+        except RuntimeError:
+            pass  # event loop already closed (shutting down)
+
+    def resync_all(self, reason: str) -> None:
+        if self.devices_cb is None:
+            return
+        devices = list(self.devices_cb())
+        if not devices:
+            return
+        log.info("Re-publishing Home Assistant discovery and state for %d light(s) (%s)", len(devices), reason)
+        for dev in devices:
+            self.publish_state(dev)
+
     def _on_message(self, client: Any, userdata: Any, msg: Any) -> None:
         try:
             topic = msg.topic
             payload = msg.payload.decode("utf-8", errors="replace").strip()
+            if topic == self.ha_status_topic:
+                if payload.lower() == "online":
+                    self.schedule_resync("Home Assistant came online")
+                return
             parts = topic[len(self.base_topic) + 1 :].split("/")
             if len(parts) >= 2 and parts[1] == "set":
                 device_id = parts[0]
@@ -820,6 +856,7 @@ class BrizLabsLocalServer:
             base_topic=os.environ.get("BRIDGE_BASE_TOPIC", "brizlabs"),
             loop=loop,
             command_cb=self.handle_ha_command,
+            devices_cb=lambda: list(self.devices.values()),
         )
         self.ha.start()
 

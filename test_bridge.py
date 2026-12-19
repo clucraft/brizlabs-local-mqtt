@@ -8,6 +8,8 @@ import urllib.request
 
 from brizlabs_bridge import (
     BrizLabsLocalServer,
+    DeviceSession,
+    HomeAssistantBridge,
     build_publish_packet,
     decode_mqtt_str,
     encode_mqtt_str,
@@ -180,5 +182,75 @@ async def run_test() -> None:
             pass
 
 
+class FakePahoClient:
+    """Records what the Home Assistant bridge publishes and subscribes to."""
+
+    def __init__(self) -> None:
+        self.published: list[tuple[str, str, bool]] = []
+        self.subscribed: list[str] = []
+
+    def publish(self, topic: str, payload: str, retain: bool = False) -> None:
+        self.published.append((topic, payload, retain))
+
+    def subscribe(self, topic: str) -> None:
+        self.subscribed.append(topic)
+
+
+class FakeMessage:
+    def __init__(self, topic: str, payload: str) -> None:
+        self.topic = topic
+        self.payload = payload.encode("utf-8")
+
+
+async def run_ha_resync_test() -> None:
+    """Discovery and state must be re-sent after the broker or Home Assistant restarts.
+
+    A Mosquitto broker without persistence forgets every retained message when it
+    restarts. If the bridge does not publish them again, Home Assistant marks the
+    lights unavailable and automations silently do nothing.
+    """
+    loop = asyncio.get_running_loop()
+    dev = DeviceSession(device_id="ct01TESTDEVICE01", client_id="rlink_ct01TESTDEVICE01|1", peer_ip="127.0.0.1", writer=None)
+    dev.state["switch_led"] = False
+    ha = HomeAssistantBridge(
+        host="unused", port=1883, username=None, password=None,
+        discovery_prefix="homeassistant", base_topic="brizlabs", loop=loop,
+        command_cb=lambda *a: None, devices_cb=lambda: [dev],
+    )
+    client = FakePahoClient()
+    ha.client = client
+
+    def topics() -> list[str]:
+        return [t for t, _, _ in client.published]
+
+    # First connection: device already known (e.g. broker restarted under a running bridge)
+    ha._on_connect(client, None, None, 0)
+    await asyncio.sleep(0.05)
+    assert "homeassistant/status" in client.subscribed, client.subscribed
+    assert "homeassistant/light/brizlabs_ct01TESTDEVICE01/config" in topics(), topics()
+    assert ("brizlabs/ct01TESTDEVICE01/availability", "online", True) in client.published
+    state = [json.loads(p) for t, p, _ in client.published if t == "brizlabs/ct01TESTDEVICE01/state"]
+    assert state and state[-1]["state"] == "OFF", state
+
+    # Home Assistant restarts and sends its birth message: everything is sent again
+    client.published.clear()
+    ha._on_message(client, None, FakeMessage("homeassistant/status", "online"))
+    await asyncio.sleep(0.05)
+    assert "homeassistant/light/brizlabs_ct01TESTDEVICE01/config" in topics(), topics()
+    assert "brizlabs/ct01TESTDEVICE01/state" in topics(), topics()
+
+    # Home Assistant going offline must not trigger anything
+    client.published.clear()
+    ha._on_message(client, None, FakeMessage("homeassistant/status", "offline"))
+    await asyncio.sleep(0.05)
+    assert client.published == [], client.published
+    print("HA RESYNC TESTS PASSED!")
+
+
+async def main() -> None:
+    await run_test()
+    await run_ha_resync_test()
+
+
 if __name__ == "__main__":
-    asyncio.run(run_test())
+    asyncio.run(main())
