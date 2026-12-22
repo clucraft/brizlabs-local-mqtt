@@ -87,6 +87,11 @@ WORK_MODE_COMMANDS: dict[str, str] = {
     "music": "music",
 }
 
+# The lights answer every property/set with a property/report that repeats the same properties,
+# even when nothing changed. No answer means the command was not applied, so it is sent again.
+CONFIRM_TIMEOUT = 2.0  # seconds to wait for the answer
+COMMAND_ATTEMPTS = 3
+
 
 # ---------------------------------------------------------------------------
 # Minimal MQTT 3.1.1 Wire Encoding / Decoding
@@ -158,6 +163,16 @@ def make_rlink_command(data: dict[str, Any]) -> bytes:
 # Device State & Local MQTT Client Session
 # ---------------------------------------------------------------------------
 
+def initial_packet_id() -> int:
+    """First MQTT packet ID for a light this process has not seen yet.
+
+    The lights silently drop a QoS 1 message whose packet ID they have already seen, and they
+    remember IDs across reconnects. Starting from the clock, one step per 10 seconds, puts a
+    restarted bridge well past the IDs the previous run used.
+    """
+    return int(time.time() // 10) % 65535 + 1
+
+
 @dataclass
 class DeviceSession:
     device_id: str
@@ -181,11 +196,16 @@ class DeviceSession:
         "sensitivity": 50,
         "countdown": 0,
     })
-    _next_pid: int = 1
+    # False until the light has reported its real state; until then self.state is only defaults
+    reported: bool = False
+    # Commands the light has not confirmed yet
+    pending: dict[str, Any] = field(default_factory=dict)
+    _next_pid: int = field(default_factory=initial_packet_id)
+    _confirm_task: asyncio.Task[None] | None = None
 
     def next_packet_id(self) -> int:
         pid = self._next_pid
-        self._next_pid = (self._next_pid % 65534) + 1
+        self._next_pid = (self._next_pid % 65535) + 1
         return pid
 
     async def send_publish(self, topic: str, payload: bytes, qos: int = 1) -> None:
@@ -197,13 +217,60 @@ class DeviceSession:
         await self.writer.drain()
 
     async def send_property_set(self, data: dict[str, Any]) -> None:
+        """Send a command and keep sending it until the light confirms it.
+
+        self.state is left alone: it only ever holds what the light itself reported.
+        """
+        self.pending.update(data)
+        self.watch_pending()
+        await self._send_command(data)
+
+    async def _send_command(self, data: dict[str, Any]) -> None:
         topic = f"rlink/{self.device_id}/thing/property/set"
         payload = make_rlink_command(data)
         log.info("[%s] TX property/set -> %s", self.device_id, payload.decode("utf-8"))
         await self.send_publish(topic, payload, qos=1)
-        # Optimistically update local cached state until the light reports back
-        for k, v in data.items():
-            self.state[k] = v
+
+    def watch_pending(self) -> None:
+        self.stop_watching()
+        self._confirm_task = asyncio.create_task(self._resend_until_confirmed())
+
+    def stop_watching(self) -> None:
+        if self._confirm_task is not None:
+            self._confirm_task.cancel()
+            self._confirm_task = None
+
+    async def _resend_until_confirmed(self) -> None:
+        for attempt in range(2, COMMAND_ATTEMPTS + 1):
+            await asyncio.sleep(CONFIRM_TIMEOUT)
+            if not self.pending:
+                return
+            log.warning("[%s] No answer to %s, sending it again (try %d of %d)",
+                        self.device_id, self.pending, attempt, COMMAND_ATTEMPTS)
+            try:
+                await self._send_command(dict(self.pending))
+            except OSError as exc:
+                log.warning("[%s] Connection lost while sending: %s", self.device_id, exc)
+        await asyncio.sleep(CONFIRM_TIMEOUT)
+        # Always give up in the end: an old command must not fire when a light returns hours later
+        if self.pending:
+            log.warning("[%s] Light never confirmed %s; giving up", self.device_id, self.pending)
+            self.pending.clear()
+
+    def confirm(self, reported: dict[str, Any]) -> None:
+        """Drop pending commands that this property/report data answers."""
+        for key, entry in reported.items():
+            if key not in self.pending:
+                continue
+            if isinstance(entry, dict) and "value" not in entry:
+                # Accepted, but the light doesn't name the value (work_mode "music" is confirmed this way)
+                self.state[key] = self.pending.pop(key)
+                continue
+            value = entry.get("value") if isinstance(entry, dict) else entry
+            # Text properties can come back under another name (work_mode "scene" is reported as
+            # "custom"), so for those any answer counts.
+            if isinstance(self.pending[key], str) or value == self.pending[key]:
+                del self.pending[key]
 
 
 # ---------------------------------------------------------------------------
@@ -455,6 +522,8 @@ class HomeAssistantBridge:
         self.publish_discovery(dev)
         prefix = f"{self.base_topic}/{dev.device_id}"
         self.client.publish(f"{prefix}/availability", "online" if dev.online else "offline", retain=True)
+        if not dev.reported:
+            return  # after a bridge restart, don't show the defaults as if the light had sent them
 
         # Resolve current effect name if scene_select matches a known preset
         current_hex = str(dev.state.get("scene_select", ""))
@@ -530,13 +599,9 @@ class BrizLabsLocalServer:
             data[prop] = payload
 
         if data:
+            # Home Assistant gets the new state when the light confirms it with a property/report
             await dev.send_property_set(data)
-            if prop == "work_mode" and payload in WORK_MODE_COMMANDS:
-                # Cache the reported name, not the command, so HA shows a valid option until the light confirms
-                dev.state["work_mode"] = payload
             self.record_log(f"HA -> {device_id}: {json.dumps(data)}")
-            if self.ha:
-                self.ha.publish_state(dev)
 
     async def handle_mqtt_client(self, reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
         peer = writer.get_extra_info("peername")
@@ -594,8 +659,16 @@ class BrizLabsLocalServer:
                         pid=old.pid if old else "MV2vjpcpei24Dj",
                         version=old.version if old else "1.0.4",
                         state=dict(old.state) if old else DeviceSession(dev_id, client_id, peer_ip, writer).state,
+                        reported=old.reported if old else False,
+                        pending=dict(old.pending) if old else {},
                     )
+                    if old:
+                        # Continue the numbering: the light ignores packet IDs it has seen before
+                        session._next_pid = old._next_pid
+                        old.stop_watching()
                     self.devices[dev_id] = session
+                    if session.pending:
+                        session.watch_pending()  # a command was cut off by the reconnect
                     log.info(
                         "[%s] CONNECT from %s (proto=%s v%d, keepalive=%ds, client_id=%s)",
                         dev_id, peer_ip, proto_name, proto_lvl, keepalive, client_id,
@@ -708,6 +781,9 @@ class BrizLabsLocalServer:
                         dev.state[key] = entry["value"]
                 else:
                     dev.state[key] = entry
+            if data:
+                dev.reported = True
+            dev.confirm(data)
 
             # Reply with report_response if ack requested
             if (msg.get("sys") or {}).get("ack") == 1:
@@ -815,8 +891,6 @@ class BrizLabsLocalServer:
                 data = json.loads(body.decode("utf-8"))
                 await dev.send_property_set(data)
                 self.record_log(f"WEB -> {dev_id}: {json.dumps(data)}")
-                if self.ha:
-                    self.ha.publish_state(dev)
                 await self._send_http(writer, 200, "application/json", json.dumps({"ok": True, "state": dev.state}).encode("utf-8"))
                 return
 
@@ -916,7 +990,7 @@ async function sendCmd(id, data) {
   await fetch('/api/devices/' + encodeURIComponent(id) + '/set', {
     method: 'POST', headers: {'Content-Type': 'application/json'}, body: JSON.stringify(data)
   });
-  setTimeout(refresh, 250);
+  setTimeout(refresh, 1200);  // give the light time to confirm
 }
 async function refresh() {
   const res = await fetch('/api/devices');
