@@ -358,7 +358,8 @@ For anyone extending the bridge. Everything here was observed from real strings 
 **Topics: broker → light**
 
 - `rlink/<id>/thing/property/set`, QoS 1, with `{"msgId","ts","version":"1.0","topic":null,"sys":null,"data":{"<code>":<value>,…},"code":0}`.
-- The light applies the change and confirms it with a `property/report`.
+- The light applies the change and confirms it with a `property/report`. It confirms every property in the command, even one that did not change.
+- The light silently ignores a QoS 1 message whose MQTT packet ID it has seen before, and it remembers IDs across reconnects. The bridge therefore never restarts its numbering when a light reconnects. It resends a command that isn't confirmed within 2 seconds, up to 3 tries in total, and only reports a new state to Home Assistant once the light has confirmed it.
 
 **Data points** (the `thing/model/get` response, captured from the real cloud):
 

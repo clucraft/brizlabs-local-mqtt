@@ -6,6 +6,7 @@ import json
 import struct
 import urllib.request
 
+import brizlabs_bridge
 from brizlabs_bridge import (
     BrizLabsLocalServer,
     DeviceSession,
@@ -223,6 +224,15 @@ async def run_ha_resync_test() -> None:
     def topics() -> list[str]:
         return [t for t, _, _ in client.published]
 
+    # A light that has not reported yet: it is announced, but no made-up state is sent
+    ha._on_connect(client, None, None, 0)
+    await asyncio.sleep(0.05)
+    assert "homeassistant/light/brizlabs_ct01TESTDEVICE01/config" in topics(), topics()
+    assert ("brizlabs/ct01TESTDEVICE01/availability", "online", True) in client.published
+    assert "brizlabs/ct01TESTDEVICE01/state" not in topics(), topics()
+    client.published.clear()
+    dev.reported = True
+
     # First connection: device already known (e.g. broker restarted under a running bridge)
     ha._on_connect(client, None, None, 0)
     await asyncio.sleep(0.05)
@@ -247,9 +257,156 @@ async def run_ha_resync_test() -> None:
     print("HA RESYNC TESTS PASSED!")
 
 
+async def run_command_confirmation_test() -> None:
+    """Commands must reach a light that drops packet IDs it has already seen.
+
+    The fake light below behaves like the real ones: it remembers packet IDs across
+    reconnects, ignores repeats, and answers every command it accepts.
+    """
+    mqtt_port = 18840
+    dev_id = "ct01TESTDEVICE02"
+    timeout, brizlabs_bridge.CONFIRM_TIMEOUT = brizlabs_bridge.CONFIRM_TIMEOUT, 0.15
+    srv = BrizLabsLocalServer("127.0.0.1", mqtt_port, "127.0.0.1", 18089)
+    server_task = asyncio.create_task(srv.run())
+    await asyncio.sleep(0.25)
+
+    seen_ids: set[int] = set()
+    received: list[dict] = []
+    light = {"switch_led": True, "bright_value": 20}
+    deaf = 0  # how many of the next commands get lost
+
+    def report(writer: asyncio.StreamWriter, keys: list[str]) -> None:
+        data = {k: {"ts": 1, "value": light[k]} for k in keys}
+        payload = json.dumps({"msgId": "1", "ts": 1, "data": data}).encode("utf-8")
+        writer.write(build_publish_packet(f"rlink/{dev_id}/thing/property/report", payload, qos=1, packet_id=1))
+
+    async def light_loop(reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
+        nonlocal deaf
+        while True:
+            pkt_type, _, body = await read_mqtt_packet(reader)
+            if pkt_type != 3:
+                continue
+            topic, idx = decode_mqtt_str(body, 0)
+            packet_id = struct.unpack("!H", body[idx : idx + 2])[0]
+            if packet_id in seen_ids:
+                continue
+            seen_ids.add(packet_id)
+            if topic.endswith("/property/set"):
+                data = json.loads(body[idx + 2 :].decode("utf-8"))["data"]
+                received.append(data)
+                if deaf:
+                    deaf -= 1
+                    continue
+                light.update(data)
+                report(writer, list(data))
+
+    async def connect() -> tuple[asyncio.StreamWriter, asyncio.Task]:
+        reader, writer = await asyncio.open_connection("127.0.0.1", mqtt_port)
+        writer.write(build_connect_packet(f"rlink_{dev_id}|1700000000", f"{dev_id}|ts=1700000000", "00"))
+        report(writer, list(light))
+        task = asyncio.create_task(light_loop(reader, writer))
+        await asyncio.sleep(0.05)
+        return writer, task
+
+    tasks = []
+    writers = []
+    try:
+        # A command after each of several reconnects: every one must be accepted at the first try
+        for on in (False, True, False, True, False):
+            writer, task = await connect()
+            writers.append(writer)
+            tasks.append(task)
+            received.clear()
+            await srv.handle_ha_command(dev_id, "json", json.dumps({"state": "ON" if on else "OFF"}))
+            await asyncio.sleep(0.05)
+            assert received == [{"switch_led": on}], (on, received)
+            assert light["switch_led"] is on and srv.devices[dev_id].state["switch_led"] is on
+            assert srv.devices[dev_id].pending == {} and srv.devices[dev_id].reported
+
+        # A lost command: the old state is kept until the resent one is confirmed
+        received.clear()
+        deaf = 1
+        await srv.handle_ha_command(dev_id, "json", json.dumps({"state": "ON"}))
+        await asyncio.sleep(0.05)
+        assert srv.devices[dev_id].state["switch_led"] is False, "state changed before the light confirmed"
+        await asyncio.sleep(0.2)
+        assert light["switch_led"] is True and srv.devices[dev_id].state["switch_led"] is True
+        await asyncio.sleep(0.4)
+        assert len(received) == 2, received
+
+        # A newer command replaces the one still waiting, and is never undone by a resend
+        received.clear()
+        deaf = 2
+        await srv.handle_ha_command(dev_id, "bright_value", "30")
+        await srv.handle_ha_command(dev_id, "bright_value", "70")
+        await asyncio.sleep(0.6)
+        assert light["bright_value"] == 70 and received[2:] == [{"bright_value": 70}], received
+
+        # Work modes: "custom" is commanded as "scene", and "music" is confirmed without a value
+        for mode, answer in (("custom", {"ts": 1, "value": "custom"}), ("music", {"ts": 1}), ("white", {"ts": 1, "value": "white"})):
+            deaf = 1  # the fake light can't translate modes, so answer by hand
+            await srv.handle_ha_command(dev_id, "work_mode", mode)
+            await asyncio.sleep(0.05)
+            payload = json.dumps({"msgId": "1", "ts": 1, "data": {"work_mode": answer}}).encode("utf-8")
+            writer.write(build_publish_packet(f"rlink/{dev_id}/thing/property/report", payload, qos=1, packet_id=1))
+            await asyncio.sleep(0.05)
+            assert srv.devices[dev_id].state["work_mode"] == mode, (mode, srv.devices[dev_id].state)
+            assert srv.devices[dev_id].pending == {}
+
+        # A light that never answers: three tries, and the state stays what the light last reported
+        received.clear()
+        deaf = 99
+        await srv.handle_ha_command(dev_id, "json", json.dumps({"state": "OFF"}))
+        await asyncio.sleep(0.8)
+        assert len(received) == 3, received
+        assert srv.devices[dev_id].state["switch_led"] is True and srv.devices[dev_id].pending == {}
+
+        # A reconnect in the middle of a command: it is sent again on the new connection
+        received.clear()
+        deaf = 1
+        await srv.handle_ha_command(dev_id, "json", json.dumps({"state": "OFF"}))
+        await asyncio.sleep(0.05)
+        writer, task = await connect()
+        writers.append(writer)
+        tasks.append(task)
+        assert light["switch_led"] is True and srv.devices[dev_id].state["switch_led"] is True
+        await asyncio.sleep(0.3)
+        assert len(received) == 2, received
+        assert light["switch_led"] is False and srv.devices[dev_id].state["switch_led"] is False
+
+        # A command to a light that is gone expires: it must not fire when the light returns later
+        await srv.handle_ha_command(dev_id, "json", json.dumps({"state": "ON"}))
+        await asyncio.sleep(0.05)
+        deaf = 1
+        await srv.handle_ha_command(dev_id, "json", json.dumps({"state": "OFF"}))
+        await asyncio.sleep(0.05)
+        writer.close()
+        await asyncio.sleep(0.8)
+        assert srv.devices[dev_id].online is False and srv.devices[dev_id].pending == {}
+        received.clear()
+        writer, task = await connect()
+        writers.append(writer)
+        tasks.append(task)
+        await asyncio.sleep(0.5)
+        assert received == [] and light["switch_led"] is True, received
+        print("COMMAND CONFIRMATION TESTS PASSED!")
+    finally:
+        brizlabs_bridge.CONFIRM_TIMEOUT = timeout
+        for task in tasks:
+            task.cancel()
+        for writer in writers:
+            writer.close()
+        server_task.cancel()
+        try:
+            await server_task
+        except asyncio.CancelledError:
+            pass
+
+
 async def main() -> None:
     await run_test()
     await run_ha_resync_test()
+    await run_command_confirmation_test()
 
 
 if __name__ == "__main__":
